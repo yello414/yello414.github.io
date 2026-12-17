@@ -602,7 +602,10 @@ function frameBird(ts){
   const inSneeze = playing && G.eventState === "sneeze";
   const inYawn = cls.contains("yawn");
   const angry = cls.contains("angry");
-  const bliss = cls.contains("bliss") && !angry;
+  /* 気持ちいいカキカキの保持期間中は、ストロークの折り返しの間も目閉じを維持する */
+  const scratchBliss = playing && !inAlert && !inSneeze && G.sniffing <= 0 &&
+    G.elapsed < (G.blissUntil || -9);
+  const bliss = (cls.contains("bliss") || scratchBliss) && !angry && !inAlert && !inSneeze;
   const sniffed = cls.contains("sniffed");
   const shaking = cls.contains("shaking");
   const calm = reducedMotion ? .3 : 1;
@@ -610,6 +613,11 @@ function frameBird(ts){
   /* ---- 表情の目標値 ---- */
   let blissTarget = 0, angryTarget = angry ? 1 : 0, blinking = false;
   if(!angry && (bliss || inYawn || anim.hop > 0)) blissTarget = 1;
+  if(bliss){
+    /* うっとり中はまばたきを止め、目を開けた直後にもすぐ閉じ直さない */
+    faceCur.blinkPhase = -1;
+    faceCur.blinkAt = t + 2.4;
+  }
   /* まばたき：目閉じ表情へ短くクロスフェード */
   if(faceCur.blinkPhase < 0 && t > faceCur.blinkAt && !bliss && !angry && !inAlert && !inYawn)
     faceCur.blinkPhase = 0;
@@ -620,7 +628,10 @@ function frameBird(ts){
       Math.sin(Math.min(1, faceCur.blinkPhase) * Math.PI) * .96);
     if(faceCur.blinkPhase >= 1){ faceCur.blinkPhase = -1; faceCur.blinkAt = t + rand(2.0, 4.8); }
   }
-  faceCur.bliss = damp(faceCur.bliss, blissTarget, blinking ? 30 : 9, dt);
+  /* 目閉じはすっと入り切って保持、目開けは少しゆっくり戻す */
+  faceCur.bliss = damp(faceCur.bliss, blissTarget, blinking ? 30 : blissTarget >= 1 ? 16 : 7, dt);
+  if(blissTarget >= 1 && faceCur.bliss > .985) faceCur.bliss = 1;
+  if(blissTarget === 0 && faceCur.bliss < .015) faceCur.bliss = 0;
   faceCur.angry = damp(faceCur.angry, angryTarget, 13, dt);
   $("faceBliss").style.opacity = faceCur.bliss.toFixed(3);
   $("faceAngry").style.opacity = faceCur.angry.toFixed(3);
@@ -632,7 +643,8 @@ function frameBird(ts){
   faceCur.tilt = damp(faceCur.tilt, tiltTarget, 6.5, dt);
 
   /* ---- 呼吸・膨らみ・ズーム ---- */
-  const breathe = Math.sin(t * 2.05) * .0075 * calm * (inAlert ? .3 : 1);
+  const breathe = Math.sin(t * (bliss ? 1.7 : 2.05)) * .0075 * calm *
+    (inAlert ? .3 : bliss ? 1.35 : 1); /* うっとり中はゆっくり深い呼吸 */
   const puff = (anim.puff - 1);
   faceCur.zoom = damp(faceCur.zoom, anim.zoom, 5, dt);
   anim.cheekPulse = Math.max(0, anim.cheekPulse - dt * 3.0);
@@ -640,13 +652,13 @@ function frameBird(ts){
   anim.sneezeJerk = Math.max(0, anim.sneezeJerk - dt * 4.2);
   if(anim.hop > 0) anim.hop = Math.max(0, anim.hop - dt / 1.15);
   if(anim.talk > 0) anim.talk -= dt;
-  const cheekSwell = scratching ? anim.cheekPulse * .013 : 0;
+  const cheekSwell = (scratching || scratchBliss) ? anim.cheekPulse * .013 : 0;
   const sx = (1 + puff * .5 + breathe + cheekSwell) * faceCur.zoom;
   const sy = (1 + puff * .3 + breathe * .55) * faceCur.zoom;
 
   /* ---- 視線・ポップ・くしゃみ・ホップ・逃走（小さな平行移動のみ） ---- */
   let tx = 0, ty = Math.sin(t * 2.05 + .6) * 1.4 * calm;
-  if(anim.pointerSeen && !inAlert && !angry){
+  if(anim.pointerSeen && !inAlert && !angry && !bliss){ /* 目閉じ中は指を追わず、身を預ける */
     tx += (anim.pointerX - .5) * 6 * calm;
     ty += (anim.pointerY - .42) * 4 * calm;
   }
@@ -678,8 +690,8 @@ function frameBird(ts){
   $("birdTilt").style.transform = "rotate(" + rot.toFixed(3) + "deg)";
 
   /* ---- ほっぺの膨らみ／ほんのり赤み ---- */
-  const side = scratching ? G.scratchSide : 0;
-  const glowBase = clamp(anim.blush, 0, 1) * .22 * faceCur.bliss;
+  const side = (scratching || scratchBliss) ? G.scratchSide : 0;
+  const glowBase = clamp(anim.blush, 0, 1) * .30 * faceCur.bliss;
   const pulseGlow = anim.cheekPulse * .55;
   const gl = $("glowL"), gr = $("glowR");
   gl.style.opacity = clamp(glowBase + (side < 0 ? pulseGlow : pulseGlow * .25), 0, .85).toFixed(3);
@@ -963,6 +975,7 @@ function startRun(){
     sweetSide: Math.random()<.5 ? -1 : 1, sweetTimer: rand(11,16),
     lastScratchAt:-9, lastActionAt:0, idleWarned:false,
     scratching:false, scratchSide:0, scratchSpeed:0, scratchQuality:"none",
+    blissCharge:0, blissUntil:-9, /* うっとり表情の入りと保持（折り返しの間も目閉じ維持） */
     pokeCooldown:0, speechCooldown:0, featherBonus:0
   };
   $("startOverlay").hidden = true;
@@ -1142,6 +1155,7 @@ function doSniff(){
   if(!G || !G.playing || G.sniffing > 0 || G.sniffCooldown > 0) return;
   ac();
   G.sniffing = 1.25;
+  G.blissUntil = -9; G.blissCharge = 0; birdWrap.classList.remove("bliss");
   G.lastActionAt = G.elapsed;
   birdWrap.classList.add("sniffed");
   anim.zoom = 1.13;
@@ -1189,6 +1203,7 @@ function startAlert(){
   G.alertLeft = bird.params.alertDur * rand(.9, 1.15);
   G.alertMove = 0;
   stage.classList.add("alerting");
+  G.blissUntil = -9; G.blissCharge = 0; /* 「ん？」ではしっかり目を開ける */
   birdWrap.classList.remove("bliss");
   birdWrap.classList.add("alert");
   anim.tilt = 0; anim.alertPop = 1;
@@ -1221,6 +1236,7 @@ function startEvent(){
     tone(bird.sp.pitch * .7, .5, "sine", .07, bird.sp.pitch * .5);
   } else if(kind === "sneeze"){
     G.eventLeft = 1.15;
+    G.blissUntil = -9; G.blissCharge = 0; birdWrap.classList.remove("bliss");
     birdWrap.classList.add("alert");
     say("くしゅん…？（止まって）", 1150, true);
     sfx.warn(bird.sp.pitch * 1.2);
@@ -1334,7 +1350,14 @@ stage.addEventListener("pointermove", e=>{
   pointer.x = e.clientX; pointer.y = e.clientY; pointer.t = now;
 });
 function endPointer(e){
-  if(pointer && e.pointerId === pointer.id){ pointer = null; if(G) G.scratching = false; }
+  if(pointer && e.pointerId === pointer.id){
+    pointer = null;
+    if(G){
+      G.scratching = false;
+      /* 指を離したら余韻だけ残して通常表情へ（持ち替えの短い離しでは目閉じが続く） */
+      if(G.playing) G.blissUntil = Math.min(G.blissUntil, G.elapsed + .4);
+    }
+  }
 }
 stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
@@ -1342,6 +1365,7 @@ function handlePoke(p){
   const zone = zoneOf(p);
   if(zone === "danger" && G.elapsed > (G.pokeCooldown || 0)){
     G.pokeCooldown = G.elapsed + 1.2;
+    G.blissUntil = -9; G.blissCharge = 0; birdWrap.classList.remove("bliss");
     G.irritation = clamp(G.irritation + 15 * bird.params.gain, 0, 100);
     say(pick(["そこはやめて！","いたっ","くちばし触るな！"]), 1300, true);
     sfx.warn(bird.sp.pitch * 1.4);
@@ -1446,11 +1470,17 @@ function tick(ts){
     } else {
       G.scratchQuality = "slow";
     }
-    birdWrap.classList.toggle("bliss", G.scratchQuality === "sweet" || G.scratchQuality === "ok");
+    /* 気持ちいい速さ（ゆっくり〜当たり）ならうっとり保持を更新。
+       速すぎる時は更新しないので、続くと自然に目が開く（瞬間的な速さの跳ねでは開かない） */
+    if(G.scratchQuality !== "fast"){
+      G.blissCharge = Math.min(.3, G.blissCharge + dt);
+      if(G.blissCharge >= .14) G.blissUntil = G.elapsed + .85;
+    } else {
+      G.blissCharge = Math.max(0, G.blissCharge - dt * 2);
+    }
     anim.tilt = G.scratchSide * 13;
-    anim.blush = .8;
+    anim.blush = G.scratchQuality === "sweet" ? .95 : .8;
   } else {
-    birdWrap.classList.remove("bliss");
     anim.blush = .3;
     if(!inAlert) anim.tilt = G.sweetSide * 6;
     /* combo breaks after a real gap (alert pauses are safe) */
@@ -1458,8 +1488,20 @@ function tick(ts){
       G.comboTime = 0; G.comboLevel = 0;
     }
   }
+  /* うっとり保持中は目閉じ＋カキカキ側へ首を預けたまま。止めれば保持が切れて通常表情へ */
+  const blissHold = !inAlert && !inSneeze && G.sniffing <= 0 && G.elapsed < G.blissUntil;
+  birdWrap.classList.toggle("bliss", blissHold);
+  if(blissHold){
+    anim.tilt = G.scratchSide * 13;
+    anim.blush = Math.max(anim.blush, .85);
+    if(!reducedMotion && Math.random() < dt * .9)
+      particles(G.scratchSide < 0 ? 38 : 62, 30, 1, [HEART, SPARK]);
+  } else if(G.elapsed >= G.blissUntil){
+    G.blissCharge = Math.max(0, G.blissCharge - dt * 3);
+  }
   /* body scratch: mild annoyance */
   if(G.bodyScratchAt && G.elapsed - G.bodyScratchAt < .22 && !activelyScratching){
+    G.blissUntil = Math.min(G.blissUntil, G.elapsed + .25); /* 体は「ほっぺがいい」と目を開ける */
     G.irritation += 2.4 * p.gain * dt;
     if(G.elapsed > G.speechCooldown){
       say("ほっぺがいい…", 1200);
