@@ -274,13 +274,17 @@
   .birdShift{ position:absolute; inset:0; will-change:transform; }
   .birdBox{ position:absolute; bottom:1.5%; left:50%; height:92%;
     aspect-ratio:440/512; transform:translateX(-50%); }
-  .birdFloat,.birdTilt{ position:absolute; inset:0; will-change:transform,opacity; }
-  .birdFloat{ transform-origin:50% 88%;
+  /* 体レイヤー（完全固定）と首・頭レイヤー（首かしげだけ動く）の2枚構成。
+     画像は読み込み時に首まわりのぼかし境界で2枚に分離する（splitBirdLayers）。
+     birdFloat はホップ／逃走のときだけ全身を動かす外側ラッパー。 */
+  .birdFloat,.bodyLayer,.headLayer{ position:absolute; inset:0; }
+  .birdFloat{ transform-origin:50% 88%; will-change:transform,opacity;
     filter:drop-shadow(0 12px 13px rgba(105,72,28,.30)); }
-  .birdTilt{ transform-origin:50% 82%; }
-  .birdBox img.face{ position:absolute; inset:0; width:100%; height:100%;
-    object-fit:contain; display:block; pointer-events:none; }
-  #faceBliss,#faceAngry{ opacity:0; }
+  .bodyLayer{ transform:none; animation:none; } /* 体・脚は一切動かさない */
+  .headLayer{ will-change:transform; transform-origin:50% 44%; }
+  .birdBox canvas.face{ position:absolute; inset:0; width:100%; height:100%;
+    display:block; pointer-events:none; }
+  #bodyBliss,#bodyAngry,#headBliss,#headAngry{ opacity:0; }
   .cheekGlow{ position:absolute; width:27%; aspect-ratio:1; border-radius:50%;
     pointer-events:none; opacity:0; mix-blend-mode:screen;
     background:radial-gradient(circle, rgba(255,214,190,.85) 0%, rgba(255,190,170,.35) 45%, rgba(255,190,170,0) 72%);
@@ -353,13 +357,20 @@
     <div class="sunpatch"></div>
     <div class="birdWrap breathing" id="birdWrap" role="img" aria-label="インコ">
       <div class="birdShift" id="birdShift"><div class="birdBox" id="birdBox">
-        <div class="birdFloat" id="birdFloat"><div class="birdTilt" id="birdTilt">
-          <img class="face" id="faceNormal" alt="" draggable="false">
-          <img class="face" id="faceBliss" alt="" draggable="false">
-          <img class="face" id="faceAngry" alt="" draggable="false">
-          <div class="cheekGlow" id="glowL"></div>
-          <div class="cheekGlow" id="glowR"></div>
-        </div></div>
+        <div class="birdFloat" id="birdFloat">
+          <div class="bodyLayer" aria-hidden="true">
+            <canvas class="face" id="bodyNormal" width="440" height="512"></canvas>
+            <canvas class="face" id="bodyBliss" width="440" height="512"></canvas>
+            <canvas class="face" id="bodyAngry" width="440" height="512"></canvas>
+          </div>
+          <div class="headLayer" id="headLayer">
+            <canvas class="face" id="headNormal" width="440" height="512"></canvas>
+            <canvas class="face" id="headBliss" width="440" height="512"></canvas>
+            <canvas class="face" id="headAngry" width="440" height="512"></canvas>
+            <div class="cheekGlow" id="glowL"></div>
+            <div class="cheekGlow" id="glowR"></div>
+          </div>
+        </div>
         <div class="cheekRing" id="ringL" style="left:32.5%;top:32%"></div>
         <div class="cheekRing" id="ringR" style="left:67.5%;top:32%"></div>
       </div></div>
@@ -563,15 +574,73 @@ const CHEEK_Y = { okina:.32, kogane:.32, okame:.38, zuaka:.32, mameruriha:.28,
   "oohana-f":.31 };
 const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 let curImgKey = "shirohara";
-const faceCur = { bliss:0, angry:0, tilt:0, zoom:1, tx:0, ty:0, shift:0, fleeT:0,
+const faceCur = { bliss:0, angry:0, tilt:0, zoom:1, tx:0, ty:0, lean:0, wtx:0, wty:0, shift:0, fleeT:0,
                   blinkAt:2.4, blinkPhase:-1, lastTs:0, elapsed:0 };
 
+/* ---- 画像を「体（固定）」と「首・頭（動く）」の2レイヤーに分離 ----
+   首まわりの楕円境界をぼかしたマスクで分ける。体側は頭の深部だけ透明にし、
+   境界帯は元の羽の絵を残すので、静止時は元の絵と一致し、頭だけ傾けても
+   継ぎ目や二重像が出ない。体・脚・止まり木はこの分離で完全固定になる。 */
+const headMaskCache = {};
+function headMask(cheekY, W, H){
+  const key = cheekY + "x" + W + "x" + H;
+  if(headMaskCache[key]) return headMaskCache[key];
+  const f = new Float32Array(W * H);
+  const cx = .5, cy = cheekY + .01, rx = .29, ryTop = cy + .06, ryBot = .145;
+  for(let y = 0; y < H; y++){
+    const yf = y / H, dy = (yf - cy) / (yf < cy ? ryTop : ryBot);
+    for(let x = 0; x < W; x++){
+      const dx = (x / W - cx) / rx;
+      let t = (1 - Math.sqrt(dx * dx + dy * dy)) / .20;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      f[y * W + x] = t * t * (3 - 2 * t);
+    }
+  }
+  headMaskCache[key] = f;
+  return f;
+}
+function splitBirdLayers(img, cheekY, headCv, bodyCv){
+  const W = img.naturalWidth, H = img.naturalHeight;
+  if(!W || !H) return;
+  const tmp = document.createElement("canvas");
+  tmp.width = W; tmp.height = H;
+  const tctx = tmp.getContext("2d", { willReadFrequently:true });
+  tctx.drawImage(img, 0, 0);
+  let src;
+  try{ src = tctx.getImageData(0, 0, W, H); }catch(e){ return; }
+  const f = headMask(cheekY, W, H);
+  const headData = new ImageData(new Uint8ClampedArray(src.data), W, H);
+  const bodyData = new ImageData(new Uint8ClampedArray(src.data), W, H);
+  const hd = headData.data, bd = bodyData.data;
+  for(let i = 0, p = 3; i < f.length; i++, p += 4){
+    const a = src.data[p], fv = f[i];
+    hd[p] = a * fv;
+    /* 体側は頭の深部（f>.82）だけ消す。境界帯は元の絵を残して継ぎ目を消す */
+    let t = (fv - .82) / .18;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    bd[p] = a * (1 - t * t * (3 - 2 * t));
+  }
+  [headCv, bodyCv].forEach(cv => { cv.width = W; cv.height = H; });
+  headCv.getContext("2d").putImageData(headData, 0, 0);
+  bodyCv.getContext("2d").putImageData(bodyData, 0, 0);
+}
+let birdImgToken = 0;
 function setBirdImage(sp, sex){
   curImgKey = (sp.name === "オオハナインコ" && sex === "メス") ? "oohana-f" : IMG_KEY[sp.name];
   const set = BIRD_IMG[curImgKey];
-  $("faceNormal").src = set.normal;
-  $("faceBliss").src = set.bliss;
-  $("faceAngry").src = set.angry;
+  const cheekY = CHEEK_Y[curImgKey] || .32;
+  const token = ++birdImgToken;
+  [["normal","headNormal","bodyNormal"],["bliss","headBliss","bodyBliss"],
+   ["angry","headAngry","bodyAngry"]].forEach(([kind, headId, bodyId]) => {
+    const img = new Image();
+    img.onload = () => {
+      if(token !== birdImgToken) return; /* 別の子に切り替わっていたら捨てる */
+      splitBirdLayers(img, cheekY, $(headId), $(bodyId));
+    };
+    img.src = set[kind];
+  });
+  /* 首の付け根を回転軸にする（種類ごとのほっぺの高さ基準） */
+  $("headLayer").style.transformOrigin = "50% " + ((cheekY + .115) * 100).toFixed(1) + "%";
   $("birdWrap").setAttribute("aria-label", sp.name);
   const cy = CHEEK_Y[curImgKey] || .52;
   zones.cheekL.y = zones.cheekR.y = cy;
@@ -633,17 +702,20 @@ function frameBird(ts){
   if(blissTarget >= 1 && faceCur.bliss > .985) faceCur.bliss = 1;
   if(blissTarget === 0 && faceCur.bliss < .015) faceCur.bliss = 0;
   faceCur.angry = damp(faceCur.angry, angryTarget, 13, dt);
-  $("faceBliss").style.opacity = faceCur.bliss.toFixed(3);
-  $("faceAngry").style.opacity = faceCur.angry.toFixed(3);
+  $("headBliss").style.opacity = $("bodyBliss").style.opacity = faceCur.bliss.toFixed(3);
+  $("headAngry").style.opacity = $("bodyAngry").style.opacity = faceCur.angry.toFixed(3);
 
-  /* ---- 首を軸にした小さな傾き ---- */
-  let tiltTarget = clamp(anim.tilt, -13, 13) * .27;
+  /* ---- 首かしげ：動くのは首・頭レイヤーだけ。体・脚・止まり木は完全固定 ---- */
+  let tiltTarget = clamp(anim.tilt, -13, 13) * .58; /* カキカキ側へ最大約7.5° */
   if(inAlert || angry) tiltTarget = 0;
-  if(!playing && !angry) tiltTarget += Math.sin(t * .55) * .8 * calm; /* 待機中の首かしげ */
+  if(!playing && !angry) tiltTarget += Math.sin(t * .55) * 1.7 * calm; /* 待機中の首かしげ */
   faceCur.tilt = damp(faceCur.tilt, tiltTarget, 6.5, dt);
+  /* うっとり中はカキカキ側へ首を預ける（横へ寄せて少し沈む） */
+  const leanTarget = (scratching || scratchBliss) ? G.scratchSide * 6 * calm : 0;
+  faceCur.lean = damp(faceCur.lean, leanTarget, 5, dt);
 
-  /* ---- 呼吸・膨らみ・ズーム ---- */
-  const breathe = Math.sin(t * (bliss ? 1.7 : 2.05)) * .0075 * calm *
+  /* ---- 呼吸・膨らみ・吸いズームも頭レイヤーだけ ---- */
+  const breathe = Math.sin(t * (bliss ? 1.7 : 2.05)) * .006 * calm *
     (inAlert ? .3 : bliss ? 1.35 : 1); /* うっとり中はゆっくり深い呼吸 */
   const puff = (anim.puff - 1);
   faceCur.zoom = damp(faceCur.zoom, anim.zoom, 5, dt);
@@ -653,11 +725,13 @@ function frameBird(ts){
   if(anim.hop > 0) anim.hop = Math.max(0, anim.hop - dt / 1.15);
   if(anim.talk > 0) anim.talk -= dt;
   const cheekSwell = (scratching || scratchBliss) ? anim.cheekPulse * .013 : 0;
-  const sx = (1 + puff * .5 + breathe + cheekSwell) * faceCur.zoom;
-  const sy = (1 + puff * .3 + breathe * .55) * faceCur.zoom;
+  const headZoom = 1 + (faceCur.zoom - 1) * .85; /* 吸う時は顔が寄る */
+  const sx = (1 + puff * .55 + breathe + cheekSwell) * headZoom;
+  const sy = (1 + puff * .35 + breathe * .55) * headZoom;
 
-  /* ---- 視線・ポップ・くしゃみ・ホップ・逃走（小さな平行移動のみ） ---- */
-  let tx = 0, ty = Math.sin(t * 2.05 + .6) * 1.4 * calm;
+  /* ---- 頭の平行移動：視線・ポップ・くしゃみ・おしゃべり・首振り ---- */
+  let tx = faceCur.lean, ty = Math.sin(t * 2.05 + .6) * 1.2 * calm;
+  if(bliss) ty += 2.5 * calm; /* 首を預けて沈む */
   if(anim.pointerSeen && !inAlert && !angry && !bliss){ /* 目閉じ中は指を追わず、身を預ける */
     tx += (anim.pointerX - .5) * 6 * calm;
     ty += (anim.pointerY - .42) * 4 * calm;
@@ -667,27 +741,34 @@ function frameBird(ts){
   ty += jerk * 13;
   if(anim.talk > 0 && !inYawn) ty += Math.sin(t * 16) * 1.1 * Math.min(1, anim.talk);
   if(shaking) tx += Math.sin(t * 52) * 1.7 * calm;
-  let rot = faceCur.tilt, opacity = 1;
+  faceCur.tx = damp(faceCur.tx, tx, 7, dt);
+  faceCur.ty = damp(faceCur.ty, ty, 7, dt);
+
+  const pop = 1 + anim.alertPop * .022;
+  $("headLayer").style.transform =
+    "translate(" + faceCur.tx.toFixed(2) + "px," + faceCur.ty.toFixed(2) + "px)" +
+    " rotate(" + faceCur.tilt.toFixed(3) + "deg)" +
+    " scale(" + (sx * pop).toFixed(4) + "," + (sy * pop * (1 - jerk * .025)).toFixed(4) + ")";
+
+  /* ---- 全身が動くのはホップ（喜び）と逃走のときだけ ---- */
+  let wtx = 0, wty = 0, wrot = 0, opacity = 1;
   if(anim.hop > 0){
     const hp = 1 - anim.hop;
-    ty -= Math.abs(Math.sin(hp * Math.PI * 2)) * 13 * anim.hop;
-    rot += Math.sin(hp * Math.PI * 4) * 1.6 * anim.hop;
+    wty -= Math.abs(Math.sin(hp * Math.PI * 2)) * 13 * anim.hop;
+    wrot += Math.sin(hp * Math.PI * 4) * 1.6 * anim.hop;
   }
   if(anim.flee > 0){
     faceCur.fleeT += dt;
     const ft = faceCur.fleeT;
-    tx -= ft * 300; ty -= ft * ft * 460; rot -= ft * 16;
+    wtx -= ft * 300; wty -= ft * ft * 460; wrot -= ft * 16;
     opacity = Math.max(0, 1 - ft * .85);
   } else faceCur.fleeT = 0;
-  faceCur.tx = damp(faceCur.tx, tx, anim.flee > 0 ? 30 : 7, dt);
-  faceCur.ty = damp(faceCur.ty, ty, anim.flee > 0 ? 30 : 7, dt);
-
-  const pop = 1 + anim.alertPop * .022;
+  faceCur.wtx = damp(faceCur.wtx, wtx, anim.flee > 0 ? 30 : 7, dt);
+  faceCur.wty = damp(faceCur.wty, wty, anim.flee > 0 ? 30 : 7, dt);
   $("birdFloat").style.transform =
-    "translate(" + faceCur.tx.toFixed(2) + "px," + faceCur.ty.toFixed(2) + "px)" +
-    " scale(" + (sx * pop).toFixed(4) + "," + (sy * pop * (1 - jerk * .025)).toFixed(4) + ")";
+    "translate(" + faceCur.wtx.toFixed(2) + "px," + faceCur.wty.toFixed(2) + "px)" +
+    " rotate(" + wrot.toFixed(3) + "deg)";
   $("birdFloat").style.opacity = opacity.toFixed(3);
-  $("birdTilt").style.transform = "rotate(" + rot.toFixed(3) + "deg)";
 
   /* ---- ほっぺの膨らみ／ほんのり赤み ---- */
   const side = (scratching || scratchBliss) ? G.scratchSide : 0;
